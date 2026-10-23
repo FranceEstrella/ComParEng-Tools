@@ -55,3 +55,27 @@ When importing a graduation plan, the Academic Planner now opens a review step b
 	- Courses behind the current period that are not yet passed are marked as `Unscheduled` and highlighted in yellow.
 	- Courses behind the current period that are already passed are marked as `Will be removed` and highlighted in red.
 - Applying the preview also updates the planner's current academic period record so the imported plan and the selected period stay in sync.
+
+## Android app
+
+The Android app uses Capacitor to load the deployed Next.js app at
+`https://compareng-tools.vercel.app`. Keeping the app on the deployed server
+allows feedback and analytics API routes to continue working; a static export
+would not include those server-side routes.
+
+Requirements:
+
+- Node.js and npm
+- Android Studio with an Android SDK and emulator or connected device
+
+To open the Android project:
+
+```bash
+npm install
+npm run cap:sync
+npm run cap:open:android
+```
+
+The generated native project is in `android/`. Update `server.url` in
+`capacitor.config.ts` when the deployed web app URL changes, then run
+`npm run cap:sync` again.

@@ -1,10 +1,15 @@
 {
   "scripts": {
     "build": "next build",
+    "cap:sync": "npx cap sync",
+    "cap:open:android": "npx cap open android",
     "dev": "next dev --webpack",
     "start": "next start"
   },
   "dependencies": {
+    "@capacitor/android": "^8.5.3",
+    "@capacitor/android": "^8.5.3",
+    "@capacitor/core": "^8.5.3",
     "@dnd-kit/core": "latest",
     "@emotion/is-prop-valid": "latest",
     "@radix-ui/react-accordion": "latest",
@@ -67,6 +72,7 @@
     "vaul": "latest"
   },
   "devDependencies": {
+    "@capacitor/cli": "^8.5.3",
     "@types/canvas-confetti": "^1.9.0",
     "@types/node": "^22",
     "@types/react": "^19",
