@@ -62,7 +62,7 @@ import { parseCurriculumHtml } from "@/lib/curriculum-import"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Command, CommandGroup, CommandItem, CommandList } from "@/components/ui/command"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import NonCpeNotice from "@/components/non-cpe-notice"
+import NonCpeNotice, { OPEN_CURRICULUM_IMPORT_EVENT } from "@/components/non-cpe-notice"
 import FeedbackDialog from "@/components/feedback-dialog"
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
 import { COMPARENG_EXTENSION_IDS } from "@/lib/extension-ids"
@@ -507,6 +507,7 @@ interface SaveLoadControlsProps {
   downloadProgress: () => void
   saveMessage: string | null
   triggerUploadDialog: () => void
+  triggerCurriculumDialog: () => void
   setCourses: React.Dispatch<React.SetStateAction<Course[]>>
   setSaveMessage: (m: string | null) => void
   onImportSuccessPrompt: (details: { title: string; description: string }) => void
@@ -2344,12 +2345,11 @@ const SaveLoadControls = ({
   downloadProgress,
   saveMessage,
   triggerUploadDialog,
+  triggerCurriculumDialog,
   setCourses,
   setSaveMessage,
   onImportSuccessPrompt,
 }: SaveLoadControlsProps) => {
-  // Ref for curriculum HTML import
-  const htmlFileInputRef = useRef<HTMLInputElement>(null)
   const saveFeedbackTimerRef = useRef<number | null>(null)
   const [highlightImport, setHighlightImport] = useState(false)
   const [resetDialogOpen, setResetDialogOpen] = useState(false)
@@ -2417,51 +2417,6 @@ const SaveLoadControls = ({
     <>
         <div className="bg-white dark:bg-gray-800 p-4 rounded-lg shadow-md space-y-3">
           <h2 className="text-base font-semibold">Save & Load Progress</h2>
-
-          <input
-            type="file"
-            ref={htmlFileInputRef}
-            onChange={(e) => {
-              const file = (e.target as HTMLInputElement).files?.[0]
-              if (!file) return
-              trackAnalyticsEvent("course_tracker.curriculum_import_file", { filename: file.name })
-              const reader = new FileReader()
-              reader.onload = (ev) => {
-                try {
-                  const html = ev.target?.result as string
-                  const parsed = parseCurriculumHtml(html) as Course[]
-                  if (!parsed || parsed.length === 0) {
-                    trackAnalyticsEvent("course_tracker.curriculum_import_failed", { reason: "no_courses" })
-                    setSaveMessage("No courses found in the provided HTML file")
-                    setTimeout(() => setSaveMessage(null), 3000)
-                    return
-                  }
-                  const hydrated = hydrateCourses(parsed as Course[])
-                  registerExternalCourses(hydrated)
-                  setCourses(hydrated)
-                  setActionHistory([])
-                  saveCourseStatuses(hydrated)
-                  trackAnalyticsEvent("course_tracker.curriculum_import_success", { courseCount: hydrated.length })
-                  onImportSuccessPrompt({
-                    title: "Curriculum imported",
-                    description: "Curriculum file loaded successfully. Dismiss this prompt to continue and see progress rewards.",
-                  })
-                } catch (err) {
-                  console.error(err)
-                  trackAnalyticsEvent("course_tracker.curriculum_import_failed", { reason: "parse_error" })
-                  setSaveMessage("Failed to parse curriculum HTML file")
-                  setTimeout(() => setSaveMessage(null), 3000)
-                }
-              }
-              reader.readAsText(file)
-
-              // reset input so same file can be re-selected
-              ;(e.target as HTMLInputElement).value = ""
-            }}
-            accept=".html,.htm"
-            className="hidden"
-            aria-label="Import curriculum HTML file"
-          />
 
           <div className="space-y-2">
             <div className="flex flex-col gap-3 rounded-md border border-border/60 p-3 sm:flex-row sm:items-center sm:justify-between">
@@ -2535,7 +2490,7 @@ const SaveLoadControls = ({
               </div>
               <Button
                 size="sm"
-                onClick={() => htmlFileInputRef.current?.click()}
+                onClick={triggerCurriculumDialog}
                 className={cn("h-9 text-sm gap-2 sm:min-w-[170px] bg-indigo-600 hover:bg-indigo-700", highlightImport && "scale-[1.02]")}
               >
                 <Upload className="h-4 w-4" />
@@ -2764,6 +2719,7 @@ export default function CourseTracker() {
   const [maxYearLevelOption, setMaxYearLevelOption] = useState(4)
   const { theme } = useTheme()
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const curriculumFileInputRef = useRef<HTMLInputElement>(null)
   const [feedbackDialogOpen, setFeedbackDialogOpen] = useState(false)
   const [utilityDialogOpen, setUtilityDialogOpen] = useState(false)
   const [gradeImportRunning, setGradeImportRunning] = useState(false)
@@ -2796,6 +2752,13 @@ export default function CourseTracker() {
   const [isBottomNavVisible, setIsBottomNavVisible] = useState(false)
   const bottomNavigationRef = useRef<HTMLDivElement | null>(null)
   const [isProgressSticky, setIsProgressSticky] = useState(false)
+  const isProgressStickyRef = useRef(false)
+  const [progressCardSourceRect, setProgressCardSourceRect] = useState<{
+    left: number
+    top: number
+    width: number
+    height: number
+  } | null>(null)
   const [gradeModalCourseId, setGradeModalCourseId] = useState<string | null>(null)
   const [gradeModalForm, setGradeModalForm] = useState<GradeModalFormState>({ year: null, term: null, grade: "" })
   const [gradeModalError, setGradeModalError] = useState<string | null>(null)
@@ -4442,6 +4405,13 @@ export default function CourseTracker() {
     }
   }
 
+  const triggerCurriculumDialog = () => {
+    if (curriculumFileInputRef.current) {
+      curriculumFileInputRef.current.value = ""
+      curriculumFileInputRef.current.click()
+    }
+  }
+
   const dismissDependencyNotice = () => {
     setDependencyNoticeDismissed(true)
     if (typeof window !== "undefined") {
@@ -4545,16 +4515,68 @@ export default function CourseTracker() {
   }, [])
 
   useEffect(() => {
+    const handleOpenCurriculumImport = () => {
+      setUtilityDialogOpen(true)
+      triggerCurriculumDialog()
+    }
+
+    window.addEventListener(OPEN_CURRICULUM_IMPORT_EVENT, handleOpenCurriculumImport)
+    return () => window.removeEventListener(OPEN_CURRICULUM_IMPORT_EVENT, handleOpenCurriculumImport)
+  }, [])
+
+  useEffect(() => {
+    if (typeof window === "undefined") return
+
+    const handleHashImport = () => {
+      if (window.location.hash === "#import-curriculum") {
+        setUtilityDialogOpen(true)
+      }
+    }
+
+    handleHashImport()
+    window.addEventListener("hashchange", handleHashImport)
+    return () => window.removeEventListener("hashchange", handleHashImport)
+  }, [])
+
+  useEffect(() => {
     const progressStickyTriggerOffset = 96
     const handleScroll = () => {
       if (!progressCardRef.current) return
-      const { bottom } = progressCardRef.current.getBoundingClientRect()
-      setIsProgressSticky(bottom <= progressStickyTriggerOffset)
+
+      const rect = progressCardRef.current.getBoundingClientRect()
+      const shouldFloat = rect.bottom <= progressStickyTriggerOffset
+
+      if (shouldFloat && !isProgressStickyRef.current) {
+        setProgressCardSourceRect({
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+        })
+      }
+
+      if (!shouldFloat) {
+        setProgressCardSourceRect({
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+        })
+      }
+
+      if (shouldFloat !== isProgressStickyRef.current) {
+        isProgressStickyRef.current = shouldFloat
+        setIsProgressSticky(shouldFloat)
+      }
     }
 
     handleScroll()
     window.addEventListener("scroll", handleScroll, { passive: true } as AddEventListenerOptions)
-    return () => window.removeEventListener("scroll", handleScroll)
+    window.addEventListener("resize", handleScroll, { passive: true } as AddEventListenerOptions)
+    return () => {
+      window.removeEventListener("scroll", handleScroll)
+      window.removeEventListener("resize", handleScroll)
+    }
   }, [])
 
   useEffect(() => {
@@ -6667,13 +6689,58 @@ export default function CourseTracker() {
         aria-hidden="true"
         className="sr-only"
       />
+      <input
+        type="file"
+        ref={curriculumFileInputRef}
+        accept=".html,.htm"
+        onChange={(event) => {
+          const file = event.target.files?.[0]
+          if (!file) return
+
+          trackAnalyticsEvent("course_tracker.curriculum_import_file", { filename: file.name })
+          const reader = new FileReader()
+          reader.onload = (loadEvent) => {
+            try {
+              const html = loadEvent.target?.result as string
+              const parsed = parseCurriculumHtml(html) as Course[]
+              if (!parsed || parsed.length === 0) {
+                trackAnalyticsEvent("course_tracker.curriculum_import_failed", { reason: "no_courses" })
+                setSaveMessage("No courses found in the provided HTML file")
+                window.setTimeout(() => setSaveMessage(null), 3000)
+                return
+              }
+
+              const hydrated = hydrateCourses(parsed as Course[])
+              registerExternalCourses(hydrated)
+              setCourses(hydrated)
+              setActionHistory([])
+              saveCourseStatuses(hydrated)
+              trackAnalyticsEvent("course_tracker.curriculum_import_success", { courseCount: hydrated.length })
+              showImportSuccessPrompt({
+                title: "Curriculum imported",
+                description: "Curriculum file loaded successfully. Dismiss this prompt to continue and see progress rewards.",
+              })
+            } catch (error) {
+              console.error(error)
+              trackAnalyticsEvent("course_tracker.curriculum_import_failed", { reason: "parse_error" })
+              setSaveMessage("Failed to parse curriculum HTML file")
+              window.setTimeout(() => setSaveMessage(null), 3000)
+            }
+          }
+          reader.readAsText(file)
+          event.target.value = ""
+        }}
+        tabIndex={-1}
+        aria-label="Import curriculum HTML file"
+        className="sr-only"
+      />
       <TooltipProvider delayDuration={250} skipDelayDuration={0}>
         {typeof document !== "undefined" &&
           createPortal(
             <AnimatePresence>
               {rewardOverlay?.open && (
                 <motion.div
-                  className="fixed inset-0 z-[14000] flex items-center justify-center bg-black/75 backdrop-blur-sm"
+                  className="fixed inset-0 z-[20050] flex items-center justify-center bg-black/75 backdrop-blur-sm"
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
                   exit={{ opacity: 0 }}
@@ -6982,6 +7049,7 @@ export default function CourseTracker() {
                     downloadProgress={downloadProgress}
                     saveMessage={saveMessage}
                     triggerUploadDialog={triggerUploadDialog}
+                    triggerCurriculumDialog={triggerCurriculumDialog}
                     setCourses={setCourses}
                     setSaveMessage={setSaveMessage}
                     onImportSuccessPrompt={showImportSuccessPrompt}
@@ -7929,30 +7997,62 @@ export default function CourseTracker() {
         {mounted && typeof document !== "undefined"
           ? createPortal(
               <AnimatePresence>
-                {isProgressSticky && (
-                  <motion.div
-                    key="floating-overall-progress"
-                    className="pointer-events-none fixed inset-x-0 top-[48px] z-[19999]"
-                    initial={{ opacity: 0, y: -10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -8 }}
-                    transition={{ duration: 0.2, ease: "easeOut" }}
-                  >
-                    <div className="mx-auto w-full max-w-[95rem] px-4 pt-2 md:px-6 lg:px-8">
-                      <div className="pointer-events-auto">
-                        <OverallProgress
-                          overallProgress={overallProgress}
-                          showDetailedProgress={showDetailedProgress}
-                          setShowDetailedProgress={setShowDetailedProgress}
-                          progressByYear={progressByYear}
-                          progressByTerm={progressByTerm}
-                          courses={courses}
-                          isFloating={true}
-                        />
-                      </div>
-                    </div>
-                  </motion.div>
-                )}
+                {isProgressSticky && (() => {
+                  const viewportWidth = window.innerWidth
+                  const viewportPadding = viewportWidth >= 1024 ? 32 : viewportWidth >= 768 ? 24 : 16
+                  const targetWidth = Math.min(viewportWidth, 1520) - viewportPadding * 2
+                  const targetLeft = (viewportWidth - targetWidth) / 2
+                  const targetTop = 56
+
+                  return (
+                    <motion.div
+                      key="floating-overall-progress"
+                      className="pointer-events-auto fixed z-[19999] overflow-hidden rounded-lg"
+                      initial={progressCardSourceRect
+                        ? {
+                            left: progressCardSourceRect.left,
+                            top: progressCardSourceRect.top,
+                            width: progressCardSourceRect.width,
+                            height: progressCardSourceRect.height,
+                            opacity: 1,
+                          }
+                        : { left: targetLeft, top: -120, width: targetWidth, opacity: 0 }}
+                      animate={{
+                        left: targetLeft,
+                        top: targetTop,
+                        width: targetWidth,
+                        height: progressCardSourceRect?.height,
+                        opacity: 1,
+                      }}
+                      exit={progressCardSourceRect
+                        ? {
+                            left: progressCardSourceRect.left,
+                            top: progressCardSourceRect.top,
+                            width: progressCardSourceRect.width,
+                            height: progressCardSourceRect.height,
+                            opacity: 1,
+                          }
+                        : { opacity: 0 }}
+                      transition={{
+                        left: { type: "spring", stiffness: 260, damping: 32, mass: 0.85 },
+                        top: { type: "spring", stiffness: 260, damping: 32, mass: 0.85 },
+                        width: { type: "spring", stiffness: 260, damping: 32, mass: 0.85 },
+                        height: { duration: 0.32, ease: "easeOut" },
+                        opacity: { duration: 0.18, ease: "easeOut" },
+                      }}
+                    >
+                      <OverallProgress
+                        overallProgress={overallProgress}
+                        showDetailedProgress={showDetailedProgress}
+                        setShowDetailedProgress={setShowDetailedProgress}
+                        progressByYear={progressByYear}
+                        progressByTerm={progressByTerm}
+                        courses={courses}
+                        isFloating={true}
+                      />
+                    </motion.div>
+                  )
+                })()}
               </AnimatePresence>,
               document.body,
             )

@@ -15,6 +15,7 @@ interface NonCpeNoticeProps {
 
 const NON_CPE_STORAGE_KEY = "compareng.nonCpeNotice.dismissed"
 export const NON_CPE_NOTICE_DISMISS_EVENT = "compareng:nonCpeNoticeDismissed" as const
+export const OPEN_CURRICULUM_IMPORT_EVENT = "compareng:openCurriculumImport" as const
 
 export const markNonCpeNoticeDismissed = () => {
   if (typeof window === "undefined") return
@@ -78,15 +79,11 @@ export default function NonCpeNotice({ compact = false, onReportIssue, onNavigat
   const goToImport = (event?: React.MouseEvent<HTMLElement>) => {
     try {
       if (pathname === "/course-tracker") {
-        // ensure hash is set so Course Tracker auto-expands Save & Load
         if (typeof window !== "undefined") {
-          try { window.location.hash = "#import" } catch {}
+          try { window.location.hash = "#import-curriculum" } catch {}
+          window.dispatchEvent(new Event(OPEN_CURRICULUM_IMPORT_EVENT))
         }
-        const el = document.getElementById("import-curriculum")
-        if (el) {
-          el.scrollIntoView({ behavior: "smooth", block: "start" })
-          return
-        }
+        return
       }
       if (onNavigate) {
         onNavigate("/course-tracker#import", event)
@@ -145,7 +142,8 @@ export default function NonCpeNotice({ compact = false, onReportIssue, onNavigat
               <ExternalLink className="h-4 w-4" /> Open Program Curriculum
             </Button>
             <Button variant="outline" className="bg-transparent flex items-center gap-2" onClick={goToImport}>
-              <Upload className="h-4 w-4" /> Import in Course Tracker
+              <Upload className="h-4 w-4" />
+              {pathname === "/course-tracker" ? "Import" : "Import in Course Tracker"}
             </Button>
             <Button
               variant="outline"

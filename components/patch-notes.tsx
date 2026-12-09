@@ -346,7 +346,7 @@ export default function PatchNotesButton({ autoOpenOnce = false, buttonLabel = "
         {isMajorUpdate && (
           <>
             <div className={cn(
-              "fixed inset-0 z-[10001] flex flex-col items-center justify-center bg-[#0a2327] transition-all duration-500",
+              "absolute inset-0 z-[10001] flex flex-col items-center justify-center bg-[#0a2327] transition-all duration-500",
               isMajorStageActive("highlights") && "opacity-0 pointer-events-none",
               !isMajorStageActive("highlights") && "opacity-100"
             )}>
