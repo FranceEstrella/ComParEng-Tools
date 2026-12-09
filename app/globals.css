@@ -87,6 +87,36 @@
 @tailwind components;
 @tailwind utilities;
 
+@keyframes status-note-attention {
+  0%, 100% {
+    background-color: #eff6ff;
+    border-color: #bfdbfe;
+  }
+  50% {
+    background-color: #dbeafe;
+    border-color: #93c5fd;
+  }
+}
+
+@keyframes status-note-attention-dark {
+  0%, 100% {
+    background-color: rgb(30 58 138 / 20%);
+    border-color: #1e40af;
+  }
+  50% {
+    background-color: rgb(30 58 138 / 38%);
+    border-color: #2563eb;
+  }
+}
+
+.status-note-attention {
+  animation: status-note-attention 3.6s ease-in-out infinite;
+}
+
+.dark .status-note-attention {
+  animation-name: status-note-attention-dark;
+}
+
 :root {
   --scrollbar-track: #f1f5f9; /* slate-100 */
   --scrollbar-thumb: rgba(148, 163, 184, 0.75); /* slate-400 */
@@ -149,6 +179,10 @@ body {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .status-note-attention {
+    animation: none !important;
+  }
+
   .theme-transition,
   .theme-transition * {
     transition: none !important;
@@ -690,5 +724,31 @@ body {
   }
   body {
     @apply bg-background text-foreground;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .floating-progress-glass {
+    background-color: rgb(255 255 255 / 0.98);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .dark .floating-progress-glass {
+    background-color: rgb(17 24 39 / 0.98);
+  }
+}
+
+@media (prefers-contrast: more) {
+  .floating-progress-glass {
+    background-color: #fff;
+    border-color: rgb(15 23 42 / 0.5);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .dark .floating-progress-glass {
+    background-color: #111827;
+    border-color: rgb(255 255 255 / 0.5);
   }
 }

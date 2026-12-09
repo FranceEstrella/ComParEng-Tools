@@ -22,13 +22,15 @@ import {
   ArrowUp,
   ArrowRight,
   Calendar,
+  ChartColumnIncreasing,
   Download,
   Upload,
   Save,
   Eye,
-  Table,
-  Grid3X3,
+  PanelsTopLeft,
+  TableProperties,
   GraduationCap,
+  MoreHorizontal,
   RefreshCw,
   Plus,
   Compass,
@@ -46,11 +48,17 @@ import { Progress } from "@/components/ui/progress"
 import { CircularProgress } from "@/components/ui/circular-progress"
 import { cn } from "@/lib/utils"
 import { Switch } from "@/components/ui/switch"
-import { motion, AnimatePresence } from "framer-motion"
+import { motion, AnimatePresence, useReducedMotion } from "framer-motion"
 import { useTheme } from "@/components/theme-provider"
 import Link from "next/link"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { saveCourseStatuses, loadCourseStatuses, saveTrackerPreferences, loadTrackerPreferences } from "@/lib/course-storage"
+import {
+  saveCourseStatuses,
+  loadCourseStatuses,
+  saveTrackerPreferences,
+  loadTrackerPreferences,
+  TRACKER_PREFERENCES_KEY,
+} from "@/lib/course-storage"
 import {
   initialCourses,
   registerExternalCourses,
@@ -80,6 +88,7 @@ import { trackAnalyticsEvent } from "@/lib/analytics-client"
 const APP_VERSION = orderedPatchNotes[0]?.version ?? "Dev"
 const GAMIFICATION_STORAGE_KEY = "courseTracker.gamification.v1"
 const PROFILE_STORAGE_KEY = "courseTracker.profile.v1"
+const STATUS_NOTE_DISMISSED_STORAGE_KEY = "courseTracker.statusNoteDismissed"
 const GRADE_IMPORT_HISTORY_STORAGE_KEY = "courseTracker.gradeImportHistory.v1"
 const ONBOARDING_GRADE_IMPORT_HANDOFF_KEY = "compareng.onboarding.gradeImportHandoff.v1"
 const TERM_BADGE_XP_BY_YEAR: Record<number, number> = {
@@ -479,9 +488,16 @@ interface FilterAndSearchControlsProps {
   pendingEligibleVisibleCount: number
   activeVisibleCount: number
   futureVisibleCount: number
+  futureCount: number
   onMarkEligiblePendingAsActive: () => void
   onMarkAllActiveAsPassed: () => void
   onMarkAllFutureAsActive: () => void
+  onSaveGradesAsPdf: () => void
+  courseYearFilter: number | "all"
+  onCourseYearFilterChange: (value: number | "all") => void
+  courseTermFilter: TermName | "all"
+  onCourseTermFilterChange: (term: TermName | "all") => void
+  yearLevelOptions: number[]
 }
 
 interface CourseAliasControlsProps {
@@ -494,8 +510,7 @@ interface CourseAliasControlsProps {
 
 interface OverallProgressProps {
   overallProgress: ProgressStats
-  showDetailedProgress: boolean
-  setShowDetailedProgress: (b: boolean) => void
+  program: string
   progressByYear: { [key: number]: ProgressStats }
   progressByTerm: { [key: number]: { [term: string]: ProgressStats } }
   courses: Course[]
@@ -521,8 +536,9 @@ interface AcademicTimelineProps {
   onCurrentYearLevelChange: (value: number) => void
   currentTerm: TermName
   onCurrentTermChange: (term: TermName) => void
-  yearLevelOptions: number[]
-  onExtendYearOptions: () => void
+  yearLevelOptions: number[] | null
+  activeCourseCount: number
+  onMarkActiveCourse: () => void
 }
 
 interface YearTermOption {
@@ -987,36 +1003,53 @@ const fallbackGraduationLabel = (baseStartYear: number): string => {
   return `S.Y ${normalizedBase + 4}-${normalizedBase + 5}`
 }
 
-const deriveExpectedGraduationFromSnapshot = (
+const getPlannedSemesters = (
   snapshot: PlannerSavedPlanSnapshot | null,
-  fallbackStartYear: number,
-): string => {
-  if (!snapshot || !Array.isArray(snapshot.semesters) || snapshot.semesters.length === 0) {
-    return fallbackGraduationLabel(fallbackStartYear)
-  }
+): Array<{ year: number; term: TermName }> => {
+  if (!snapshot || !Array.isArray(snapshot.semesters)) return []
 
-  const normalizedSemesters = snapshot.semesters
+  return snapshot.semesters
+    .filter((semester) => Boolean(semester && Array.isArray(semester.courseIds) && semester.courseIds.length > 0))
     .map((semester) => {
-      const normalizedYear = Number.parseInt(String(semester.year), 10)
-      if (!Number.isFinite(normalizedYear)) return null
-      return {
-        year: Math.floor(normalizedYear),
-        term: normalizePlannerTerm(semester.term),
-      }
+      const year = Number.parseInt(String(semester.year), 10)
+      if (!Number.isFinite(year)) return null
+      return { year: Math.floor(year), term: normalizePlannerTerm(semester.term) }
     })
     .filter((semester): semester is { year: number; term: TermName } => semester !== null)
     .sort((a, b) => {
       if (a.year !== b.year) return a.year - b.year
       return plannerTermIndex(a.term) - plannerTermIndex(b.term)
     })
+}
 
+const getPlannerTimelineYears = (
+  snapshot: PlannerSavedPlanSnapshot | null,
+  fallbackStartYear: number,
+): number[] => {
+  const semesters = getPlannedSemesters(snapshot)
+  if (semesters.length === 0) return []
+
+  const baseStartYear =
+    snapshot && Number.isFinite(snapshot.startYear) ? Math.floor(snapshot.startYear) : Math.floor(fallbackStartYear)
+  const plannedYearLevels = semesters
+    .map((semester) => (semester.year >= 1900 ? semester.year - baseStartYear + 1 : semester.year))
+    .filter((yearLevel) => Number.isInteger(yearLevel) && yearLevel > 0)
+
+  return Array.from(new Set(plannedYearLevels)).sort((a, b) => a - b)
+}
+
+const deriveExpectedGraduationFromSnapshot = (
+  snapshot: PlannerSavedPlanSnapshot | null,
+  fallbackStartYear: number,
+): string => {
+  const normalizedSemesters = getPlannedSemesters(snapshot)
   if (normalizedSemesters.length === 0) {
-    return fallbackGraduationLabel(snapshot.startYear ?? fallbackStartYear)
+    return fallbackGraduationLabel(fallbackStartYear)
   }
 
   const lastSemester = normalizedSemesters[normalizedSemesters.length - 1]
   const nextTerm = plannerNextTerm(lastSemester.year, lastSemester.term)
-  const baseStartYear = Number.isFinite(snapshot.startYear) ? snapshot.startYear : fallbackStartYear
+  const baseStartYear = snapshot && Number.isFinite(snapshot.startYear) ? snapshot.startYear : fallbackStartYear
   const formattedYear = formatPlannerAcademicYear(nextTerm.year, baseStartYear)
 
   if (formattedYear === "N/A") {
@@ -1569,11 +1602,20 @@ const FilterAndSearchControls = ({
   pendingEligibleVisibleCount,
   activeVisibleCount,
   futureVisibleCount,
+  futureCount,
   onMarkEligiblePendingAsActive,
   onMarkAllActiveAsPassed,
   onMarkAllFutureAsActive,
+  onSaveGradesAsPdf,
+  courseYearFilter,
+  onCourseYearFilterChange,
+  courseTermFilter,
+  onCourseTermFilterChange,
+  yearLevelOptions,
 }: FilterAndSearchControlsProps) => {
   const [open, setOpen] = useState(false)
+  const [actionsOpen, setActionsOpen] = useState(false)
+  const [bulkActionsOpen, setBulkActionsOpen] = useState(false)
   const [suggestions, setSuggestions] = useState<Course[]>([])
   const inputRef = useRef<HTMLInputElement>(null)
 
@@ -1614,212 +1656,296 @@ const FilterAndSearchControls = ({
     onSearchSelect(trimmed, selectedCourseId)
   }
 
+  const statusFilters: Array<{
+    status: CourseStatus | "all" | "future"
+    label: string
+    count: number
+    selectedClass: string
+    idleClass: string
+    toneClass?: string
+    bulkAction?: {
+      label: string
+      onClick: () => void
+      disabled: boolean
+    }
+  }> = [
+    {
+      status: "all",
+      label: "All",
+      count: courses.length,
+      selectedClass: "border-slate-300 bg-slate-100 text-slate-900 dark:border-slate-600 dark:bg-slate-700 dark:text-white",
+      idleClass: "bg-transparent text-muted-foreground",
+    },
+    {
+      status: "pending",
+      label: "Pending",
+      count: courses.filter((course) => course.status === "pending").length,
+      selectedClass: "border-amber-300 bg-amber-50 dark:border-amber-700 dark:bg-amber-950/40",
+      idleClass: "bg-transparent",
+      toneClass: "text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-950/30",
+      bulkAction: {
+        label: `Mark eligible as Active (${pendingEligibleVisibleCount})`,
+        onClick: onMarkEligiblePendingAsActive,
+        disabled: pendingEligibleVisibleCount === 0,
+      },
+    },
+    {
+      status: "active",
+      label: "Active",
+      count: courses.filter((course) => course.status === "active").length,
+      selectedClass: "border-blue-300 bg-blue-50 dark:border-blue-700 dark:bg-blue-950/40",
+      idleClass: "bg-transparent",
+      toneClass: "text-blue-700 hover:bg-blue-50 dark:text-blue-300 dark:hover:bg-blue-950/30",
+      bulkAction: {
+        label: `Mark all as Passed (${activeVisibleCount})`,
+        onClick: onMarkAllActiveAsPassed,
+        disabled: activeVisibleCount === 0,
+      },
+    },
+    {
+      status: "passed",
+      label: "Passed",
+      count: courses.filter((course) => course.status === "passed").length,
+      selectedClass: "border-emerald-300 bg-emerald-50 dark:border-emerald-700 dark:bg-emerald-950/40",
+      idleClass: "bg-transparent",
+      toneClass: "text-emerald-700 hover:bg-emerald-50 dark:text-emerald-300 dark:hover:bg-emerald-950/30",
+    },
+    {
+      status: "future",
+      label: "Future",
+      count: futureCount,
+      selectedClass: "border-purple-300 bg-purple-50 dark:border-purple-700 dark:bg-purple-950/40",
+      idleClass: "bg-transparent",
+      toneClass: "text-purple-700 hover:bg-purple-50 dark:text-purple-300 dark:hover:bg-purple-950/30",
+      bulkAction: {
+        label: `Mark all as Active (${futureVisibleCount})`,
+        onClick: onMarkAllFutureAsActive,
+        disabled: futureVisibleCount === 0,
+      },
+    },
+  ]
+
   return (
-    <div className="mb-6 space-y-4">
-      <div className="bg-white dark:bg-gray-800 p-4 rounded-lg shadow-md">
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {/* Search Input with Suggestions */}
-          <div className="relative">
-            <Label htmlFor="search-course" className="text-sm font-medium mb-1 block">
-              Search Courses
-            </Label>
-            <div className="relative">
-              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
-              <Popover
-                open={open && suggestions.length > 0}
-                onOpenChange={(next) => {
-                  setOpen(next)
-                  if (next) {
-                    inputRef.current?.focus()
+    <div className="@container mb-6 rounded-lg border border-slate-200/80 bg-white p-3 shadow-sm dark:border-slate-700/80 dark:bg-gray-800/95">
+      <div className="flex flex-col gap-3 xl:flex-row xl:items-center">
+        <div className="relative w-full min-w-0 xl:min-w-[12rem] xl:flex-1">
+          <Label htmlFor="search-course" className="sr-only">Search courses</Label>
+          <Search className="absolute left-2.5 top-1/2 z-10 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <Popover
+            open={open && suggestions.length > 0}
+            onOpenChange={(next) => {
+              setOpen(next)
+              if (next) inputRef.current?.focus()
+            }}
+            modal={false}
+          >
+            <PopoverTrigger asChild>
+              <Input
+                id="search-course"
+                name="search-course"
+                type="text"
+                aria-label="Search courses by code or name"
+                placeholder="Search courses by code or name..."
+                value={searchTerm}
+                onChange={(e) => {
+                  setSearchTerm(e.target.value)
+                  setOpen(e.target.value.length >= 3)
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault()
+                    handleJumpToSelection(searchTerm)
+                    setOpen(false)
                   }
                 }}
-                modal={false}
+                onFocus={() => {
+                  if (searchTerm.length >= 3 && suggestions.length > 0) setOpen(true)
+                }}
+                className="h-9 w-full pl-8 pr-9 text-sm"
+                autoComplete="off"
+                ref={inputRef}
+              />
+            </PopoverTrigger>
+            <PopoverContent
+              className="max-h-80 w-[min(420px,calc(100vw-3rem))] overflow-auto p-0"
+              align="start"
+              side="bottom"
+              sideOffset={6}
+              onOpenAutoFocus={(event) => event.preventDefault()}
+              onCloseAutoFocus={(event) => {
+                event.preventDefault()
+                inputRef.current?.focus()
+              }}
+            >
+              <Command>
+                <CommandList>
+                  <CommandGroup heading="Suggestions">
+                    {suggestions.map((course) => (
+                      <CommandItem
+                        key={course.id}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onSelect={() => {
+                          setSearchTerm(course.code)
+                          setOpen(false)
+                          inputRef.current?.focus()
+                          handleJumpToSelection(course.code, course.id)
+                        }}
+                        className="cursor-pointer"
+                      >
+                        <span className="font-medium">{getDisplayCode(course.code)}</span>
+                        <span className="ml-2 text-sm text-muted-foreground">{course.name}</span>
+                      </CommandItem>
+                    ))}
+                  </CommandGroup>
+                </CommandList>
+              </Command>
+            </PopoverContent>
+          </Popover>
+          {searchTerm && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Clear course search"
+              className="absolute right-0.5 top-1/2 z-10 h-8 w-8 -translate-y-1/2"
+              onClick={() => {
+                setSearchTerm("")
+                inputRef.current?.focus()
+              }}
+            >
+              <X className="h-4 w-4" />
+            </Button>
+          )}
+        </div>
+
+        <div className="flex min-w-0 max-w-full shrink-0 items-center gap-1 overflow-x-auto" role="group" aria-label="Filter courses by status">
+          {statusFilters.map(({ status, label, count, selectedClass, idleClass, toneClass, bulkAction }) => {
+            const selected = filterStatus === status
+            const button = (
+              <Button
+                type="button"
+                variant="outline"
+                aria-pressed={selected}
+                onClick={() => setFilterStatus(status)}
+                className={cn(
+                  "h-8 shrink-0 border-transparent px-2.5 text-xs",
+                  toneClass,
+                  selected ? selectedClass : idleClass,
+                )}
               >
-                <PopoverTrigger asChild>
-                  <Input
-                    id="search-course"
-                    type="text"
-                    placeholder="Search by code or name..."
-                    value={searchTerm}
-                    onChange={(e) => {
-                      setSearchTerm(e.target.value)
-                      if (e.target.value.length >= 3) setOpen(true)
-                      else setOpen(false)
+                {label} <span className="text-[11px] opacity-75">({count})</span>
+                {selected && bulkAction && <ChevronDown className="ml-1 h-3.5 w-3.5" />}
+              </Button>
+            )
+
+            if (!selected || !bulkAction) return <React.Fragment key={status}>{button}</React.Fragment>
+
+            return (
+              <Popover key={status} open={bulkActionsOpen} onOpenChange={setBulkActionsOpen}>
+                <PopoverTrigger asChild>{button}</PopoverTrigger>
+                <PopoverContent align="start" className="w-60 p-1">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    className="h-9 w-full justify-start px-2.5 text-sm"
+                    disabled={bulkAction.disabled}
+                    onClick={() => {
+                      setBulkActionsOpen(false)
+                      bulkAction.onClick()
                     }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") {
-                        e.preventDefault()
-                        handleJumpToSelection(searchTerm)
-                        setOpen(false)
-                      }
-                    }}
-                    onFocus={() => {
-                      if (searchTerm.length >= 3 && suggestions.length > 0) {
-                        setOpen(true)
-                      }
-                    }}
-                    className="pl-8 w-full"
-                    autoComplete="off" // Prevent browser autocomplete
-                    ref={inputRef}
-                  />
-                </PopoverTrigger>
-                <PopoverContent
-                  className="p-0 w-[min(420px,calc(100vw-3rem))] max-h-80 overflow-auto"
-                  align="start"
-                  side="bottom"
-                  sideOffset={6}
-                  onOpenAutoFocus={(event) => event.preventDefault()}
-                  onCloseAutoFocus={(event) => {
-                    event.preventDefault()
-                    inputRef.current?.focus()
-                  }}
-                >
-                  <Command>
-                    <CommandList>
-                      <CommandGroup heading="Suggestions">
-                        {suggestions.map((course) => (
-                          <CommandItem
-                            key={course.id}
-                            onMouseDown={(e) => e.preventDefault()}
-                            onSelect={() => {
-                              setSearchTerm(course.code)
-                              setOpen(false)
-                              inputRef.current?.focus()
-                              handleJumpToSelection(course.code, course.id)
-                            }}
-                            className="cursor-pointer"
-                          >
-                            <span className="font-medium">{getDisplayCode(course.code)}</span>
-                            <span className="ml-2 text-sm text-muted-foreground">{course.name}</span>
-                          </CommandItem>
-                        ))}
-                      </CommandGroup>
-                    </CommandList>
-                  </Command>
+                  >
+                    {bulkAction.label}
+                  </Button>
                 </PopoverContent>
               </Popover>
-              {searchTerm && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  className="absolute right-1 top-1/2 -translate-y-1/2 h-7 w-7 p-0"
-                  onClick={() => {
-                    setSearchTerm("")
-                    inputRef.current?.focus()
-                  }}
-                >
-                  <X className="h-4 w-4" />
-                </Button>
-              )}
-            </div>
+            )
+          })}
+        </div>
+
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <Label htmlFor="filter-year" className="text-xs text-muted-foreground">Year</Label>
+            <Select value={courseYearFilter === "all" ? "all" : String(courseYearFilter)} onValueChange={(value) => {
+              if (value === "all") {
+                onCourseYearFilterChange("all")
+                return
+              }
+              const parsed = Number.parseInt(value, 10)
+              if (!Number.isNaN(parsed)) onCourseYearFilterChange(parsed)
+            }}>
+              <SelectTrigger id="filter-year" className="h-8 w-[6.5rem] text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent className="z-[14000]" position="popper">
+                <SelectItem value="all">All</SelectItem>
+                {yearLevelOptions.map((year) => (
+                  <SelectItem key={year} value={String(year)}>Year {year}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Label htmlFor="filter-term" className="text-xs text-muted-foreground">Term</Label>
+            <Select value={courseTermFilter} onValueChange={(value) => {
+              onCourseTermFilterChange(value === "all" ? "all" : value as TermName)
+            }}>
+              <SelectTrigger id="filter-term" className="h-8 w-[6rem] text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent className="z-[14000]" position="popper">
+                <SelectItem value="all">All</SelectItem>
+                {["Term 1", "Term 2", "Term 3"].map((term) => (
+                  <SelectItem key={term} value={term}>{term}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
           </div>
 
-          {/* Status Filter and View Toggle */}
-          <div>
-            <Label className="text-sm font-medium mb-1 block">Filter & View Options</Label>
-            <div className="flex flex-col gap-2">
-              <div className="flex flex-col gap-2 xl:flex-row xl:items-center xl:justify-between">
-                <div className="flex flex-wrap gap-2">
-                  <Button
-                    variant={filterStatus === "all" ? "default" : "outline"}
-                    onClick={() => setFilterStatus("all")}
-                    className="text-xs"
-                  >
-                    All
-                  </Button>
-                  <Button
-                    variant={filterStatus === "pending" ? "default" : "outline"}
-                    onClick={() => setFilterStatus("pending")}
-                    className="text-xs bg-yellow-500/10 text-yellow-700 dark:text-yellow-400 border-yellow-200 dark:border-yellow-800 hover:bg-yellow-500/20"
-                  >
-                    Pending
-                  </Button>
-                  <Button
-                    variant={filterStatus === "active" ? "default" : "outline"}
-                    onClick={() => setFilterStatus("active")}
-                    className="text-xs bg-blue-500/10 text-blue-700 dark:text-blue-400 border-blue-200 dark:border-blue-800 hover:bg-blue-500/20"
-                  >
-                    Active
-                  </Button>
-                  <Button
-                    variant={filterStatus === "passed" ? "default" : "outline"}
-                    onClick={() => setFilterStatus("passed")}
-                    className="text-xs bg-green-500/10 text-green-700 dark:text-green-400 border-green-200 dark:border-green-800 hover:bg-green-500/20"
-                  >
-                    Passed
-                  </Button>
-                  <Button
-                    variant={filterStatus === "future" ? "default" : "outline"}
-                    onClick={() => setFilterStatus("future")}
-                    className="text-xs bg-purple-500/10 text-purple-700 dark:text-purple-400 border-purple-200 dark:border-purple-800 hover:bg-purple-500/20"
-                  >
-                    Future
-                  </Button>
-                </div>
-
-                {filterStatus === "pending" && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 text-xs self-start xl:self-auto"
-                    onClick={onMarkEligiblePendingAsActive}
-                    disabled={pendingEligibleVisibleCount === 0}
-                  >
-                    Mark all eligible as active ({pendingEligibleVisibleCount})
-                  </Button>
-                )}
-
-                {filterStatus === "active" && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 text-xs self-start xl:self-auto"
-                    onClick={onMarkAllActiveAsPassed}
-                    disabled={activeVisibleCount === 0}
-                  >
-                    Mark all active as passed ({activeVisibleCount})
-                  </Button>
-                )}
-
-                {filterStatus === "future" && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 text-xs self-start xl:self-auto"
-                    onClick={onMarkAllFutureAsActive}
-                    disabled={futureVisibleCount === 0}
-                  >
-                    Mark all future as active ({futureVisibleCount})
-                  </Button>
-                )}
-              </div>
-
-              <div className="flex justify-end">
-                <div className="flex border rounded-md overflow-hidden">
-                  <Button
-                    variant={viewMode === "card" ? "default" : "ghost"}
-                    size="sm"
-                    onClick={() => setViewMode("card")}
-                    className="rounded-none"
-                  >
-                    <Grid3X3 className="h-4 w-4 mr-1" />
-                    Card
-                  </Button>
-                  <Button
-                    variant={viewMode === "table" ? "default" : "ghost"}
-                    size="sm"
-                    onClick={() => setViewMode("table")}
-                    className="rounded-none"
-                  >
-                    <Table className="h-4 w-4 mr-1" />
-                    Table
-                  </Button>
-                </div>
-              </div>
-            </div>
+          <div className="flex overflow-hidden rounded-md border border-slate-200 dark:border-slate-700" role="group" aria-label="Course display mode">
+            <Button type="button" variant="ghost" size="sm"
+              aria-pressed={viewMode === "card"} onClick={() => setViewMode("card")}
+              className={cn(
+                "h-8 rounded-none border px-2.5 text-xs",
+                viewMode === "card"
+                  ? "border-blue-300 bg-blue-50 text-blue-900 shadow-sm hover:bg-blue-50 dark:border-blue-700 dark:bg-blue-950/60 dark:text-blue-100 dark:hover:bg-blue-950/60"
+                  : "border-transparent text-muted-foreground hover:bg-slate-100 dark:hover:bg-slate-700",
+              )}>
+              <PanelsTopLeft className="mr-1.5 h-3.5 w-3.5" />Card
+            </Button>
+            <Button type="button" variant="ghost" size="sm"
+              aria-pressed={viewMode === "table"} onClick={() => setViewMode("table")}
+              className={cn(
+                "h-8 rounded-none border px-2.5 text-xs",
+                viewMode === "table"
+                  ? "border-blue-300 bg-blue-50 text-blue-900 shadow-sm hover:bg-blue-50 dark:border-blue-700 dark:bg-blue-950/60 dark:text-blue-100 dark:hover:bg-blue-950/60"
+                  : "border-transparent text-muted-foreground hover:bg-slate-100 dark:hover:bg-slate-700",
+              )}>
+              <TableProperties className="mr-1.5 h-3.5 w-3.5" />Table
+            </Button>
           </div>
+
+          <Popover open={actionsOpen} onOpenChange={setActionsOpen}>
+            <PopoverTrigger asChild>
+              <Button type="button" variant="outline" size="icon" aria-label="More course options"
+                className="relative h-8 w-8" title="More options">
+                <MoreHorizontal className="h-4 w-4" />
+                <span className="pointer-fine:hidden absolute left-1/2 top-1/2 size-[max(100%,3rem)] -translate-x-1/2 -translate-y-1/2" aria-hidden="true" />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-52 p-1">
+              <Button type="button" variant="ghost" className="h-9 w-full justify-start gap-2 px-2.5 text-sm"
+                onClick={() => {
+                  setActionsOpen(false)
+                  onSaveGradesAsPdf()
+                }}>
+                <Download className="h-4 w-4" />
+                Save grades as PDF
+              </Button>
+            </PopoverContent>
+          </Popover>
         </div>
       </div>
+
     </div>
   )
 }
@@ -2132,14 +2258,48 @@ const AnimatedLinearBar = ({
 
 const OverallProgress = ({
   overallProgress,
-  showDetailedProgress,
-  setShowDetailedProgress,
+  program,
   progressByYear,
   progressByTerm,
   courses,
   isFloating,
 }: OverallProgressProps) => {
   const [expandedYears, setExpandedYears] = useState<{ [key: number]: boolean }>({})
+  const [showStatusNote, setShowStatusNote] = useState(false)
+  const [detailsOpen, setDetailsOpen] = useState(false)
+  const [isProgramHover, setIsProgramHover] = useState(false)
+
+  useEffect(() => {
+    try {
+      setShowStatusNote(window.localStorage.getItem(STATUS_NOTE_DISMISSED_STORAGE_KEY) !== "true")
+    } catch (error) {
+      console.error("Failed to load course status note dismissal preference:", error)
+      setShowStatusNote(true)
+    }
+  }, [])
+
+  const dismissStatusNote = () => {
+    setShowStatusNote(false)
+    try {
+      window.localStorage.setItem(STATUS_NOTE_DISMISSED_STORAGE_KEY, "true")
+    } catch (error) {
+      console.error("Failed to save course status note dismissal preference:", error)
+    }
+  }
+
+  const totalCredits = courses.reduce((total, course) => total + Number(course.credits || 0), 0)
+  const completedCredits = courses.reduce(
+    (total, course) => total + (course.status === "passed" ? Number(course.credits || 0) : 0),
+    0,
+  )
+  const activeCredits = courses.reduce(
+    (total, course) => total + (course.status === "active" ? Number(course.credits || 0) : 0),
+    0,
+  )
+  const pendingCredits = courses.reduce(
+    (total, course) => total + (course.status === "pending" ? Number(course.credits || 0) : 0),
+    0,
+  )
 
   const toggleYearExpansion = (year: number) => {
     setExpandedYears((prev) => ({
@@ -2152,65 +2312,110 @@ const OverallProgress = ({
   const getCoursesByYearAndTerm = (year: number, term?: string) => {
     return courses.filter((course) => course.year === year && (term ? course.term === term : true))
   }
+  const showDetailsAction = isProgramHover || detailsOpen
+  const programLabel = program.trim() || "Program not set"
 
   return (
-    <div
-      className={cn(
-        "rounded-lg border border-gray-100 bg-white p-4 shadow-md transition-all duration-300 ease-in-out dark:border-gray-700 dark:bg-gray-800",
-        isFloating &&
-          "border-blue-100/70 bg-white/[0.68] shadow-xl backdrop-blur-md supports-[backdrop-filter]:bg-white/[0.58] dark:border-slate-600/80 dark:bg-gray-900/[0.68] dark:supports-[backdrop-filter]:bg-gray-900/[0.58]",
-      )}
-    >
-      <div className="flex justify-between items-center mb-4">
-        <h2 className="text-xl font-semibold">Overall Program Progress</h2>
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => setShowDetailedProgress(!showDetailedProgress)}
-          className="flex items-center gap-2"
+    <Popover open={detailsOpen} onOpenChange={setDetailsOpen}>
+      <div
+        className={cn(
+          "@container h-full rounded-lg border border-slate-200/80 bg-white p-4 shadow-sm transition-all duration-300 ease-in-out dark:border-slate-700/80 dark:bg-gray-800",
+          isFloating &&
+            "floating-progress-glass border-white/70 bg-white/75 shadow-xl backdrop-blur-md backdrop-saturate-150 dark:border-white/10 dark:bg-gray-900/75",
+        )}
+      >
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <h2 className="flex min-w-0 items-center gap-2 text-base font-semibold leading-none">
+            <ChartColumnIncreasing className="h-4.5 w-4.5 shrink-0" />
+            <span className="truncate">Overall Program Progress</span>
+          </h2>
+          <PopoverTrigger asChild>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-label={`${detailsOpen ? "Hide" : "Show"} detailed progress for ${programLabel}`}
+              aria-expanded={detailsOpen}
+              onMouseEnter={() => setIsProgramHover(true)}
+              onMouseLeave={() => setIsProgramHover(false)}
+              onFocus={() => setIsProgramHover(true)}
+              onBlur={() => setIsProgramHover(false)}
+              className="relative h-8 min-w-[10rem] max-w-[52%] shrink-0 overflow-hidden border-slate-200 bg-slate-50 px-2.5 text-[11px] font-medium text-slate-700 !transition-[transform,translate,border-color,background-color,color,box-shadow] !duration-150 !ease-out hover:-translate-y-0.5 hover:border-blue-300 hover:bg-blue-50 hover:text-blue-800 hover:shadow-sm focus-visible:-translate-y-0.5 active:translate-y-0 motion-reduce:hover:translate-y-0 motion-reduce:focus-visible:translate-y-0 motion-reduce:!transition-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-700 dark:hover:bg-blue-900/30 dark:hover:text-blue-200"
+            >
+              <span className={cn(
+                "block truncate !transition-[opacity,transform,translate,scale] !duration-150 !ease-out motion-reduce:translate-y-0 motion-reduce:scale-100 motion-reduce:!transition-none",
+                showDetailsAction
+                  ? "-translate-y-1 scale-[0.98] opacity-0"
+                  : "translate-y-0 scale-100 opacity-100",
+              )}>
+                {programLabel}
+              </span>
+              <span className={cn(
+                "pointer-events-none absolute inset-0 inline-flex items-center justify-center gap-1 px-2 !transition-[opacity,transform,translate,scale] !duration-150 !ease-out motion-reduce:translate-y-0 motion-reduce:scale-100 motion-reduce:!transition-none",
+                showDetailsAction
+                  ? "translate-y-0 scale-100 opacity-100"
+                  : "translate-y-1 scale-[0.98] opacity-0",
+              )}>
+                <Eye className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  {detailsOpen ? "Hide Detailed Progress" : "Show Detailed Progress"}
+                </span>
+              </span>
+            </Button>
+          </PopoverTrigger>
+        </div>
+
+      <div className="mb-3 flex items-center gap-3">
+        <Progress
+          value={overallProgress.percentage}
+          aria-label="Overall program progress"
+          className="h-2.5 flex-1 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700"
+          style={{ backgroundImage: "none" }}
         >
-          <Eye className="h-4 w-4" />
-          {showDetailedProgress ? "Hide" : "Show"} Detailed Progress
-        </Button>
+          <AnimatedLinearBar value={overallProgress.percentage} gradient="linear-gradient(90deg, #10b981 0%, #34d399 100%)" />
+        </Progress>
+        <p className="shrink-0 text-xs font-medium tabular-nums text-muted-foreground">{overallProgress.percentage}% Complete</p>
       </div>
 
-      <div className="flex flex-col md:flex-row gap-4 items-center">
-        <div className="w-full md:w-2/3">
-          <Progress
-            value={overallProgress.percentage}
-            className="h-4 bg-gray-200 dark:bg-gray-700 overflow-hidden rounded-full"
-            style={{
-              backgroundImage: "none",
-            }}
-          >
-            <AnimatedLinearBar value={overallProgress.percentage} gradient="linear-gradient(90deg, #0a4da2 0%, #0f6fee 100%)" />
-          </Progress>
-          <p className="mt-2 text-center">{overallProgress.percentage}% Complete</p>
+      <div className="grid grid-cols-2 gap-2 @lg:grid-cols-4 lg:grid-cols-4">
+        <div className="min-w-0 rounded-md border border-emerald-500/25 bg-emerald-500/[0.06] p-2.5 dark:bg-emerald-500/[0.08]">
+          <p className="truncate text-[11px] font-medium text-emerald-700 dark:text-emerald-300">Completed</p>
+          <p className="mt-1 text-lg font-semibold leading-none tabular-nums text-emerald-800 dark:text-emerald-200">{overallProgress.passed}</p>
+          <p className="mt-1 text-[11px] text-emerald-700/80 dark:text-emerald-300/80">{completedCredits} Credits</p>
         </div>
-        <div className="w-full md:w-1/3 grid grid-cols-3 gap-2 text-center">
-          <div className="p-2 bg-green-100 dark:bg-green-900/30 rounded-lg">
-            <p className="text-lg font-bold text-green-700 dark:text-green-400">{overallProgress.passed}</p>
-            <p className="text-xs text-green-700 dark:text-green-400">Completed</p>
-          </div>
-          <div className="p-2 bg-blue-100 dark:bg-blue-900/30 rounded-lg">
-            <p className="text-lg font-bold text-blue-700 dark:text-blue-400">{overallProgress.active}</p>
-            <p className="text-xs text-blue-700 dark:text-blue-400">Active</p>
-          </div>
-          <div className="p-2 bg-yellow-100 dark:bg-yellow-900/30 rounded-lg">
-            <p className="text-lg font-bold text-yellow-700 dark:text-yellow-400">{overallProgress.pending}</p>
-            <p className="text-xs text-yellow-700 dark:text-yellow-400">Remaining</p>
-          </div>
+        <div className="min-w-0 rounded-md border border-blue-500/25 bg-blue-500/[0.06] p-2.5 dark:bg-blue-500/[0.08]">
+          <p className="truncate text-[11px] font-medium text-blue-700 dark:text-blue-300">Active</p>
+          <p className="mt-1 text-lg font-semibold leading-none tabular-nums text-blue-800 dark:text-blue-200">{overallProgress.active}</p>
+          <p className="mt-1 text-[11px] text-blue-700/80 dark:text-blue-300/80">{activeCredits} Credits</p>
+        </div>
+        <div className="min-w-0 rounded-md border border-amber-500/25 bg-amber-500/[0.06] p-2.5 dark:bg-amber-500/[0.08]">
+          <p className="truncate text-[11px] font-medium text-amber-700 dark:text-amber-300">Pending</p>
+          <p className="mt-1 text-lg font-semibold leading-none tabular-nums text-amber-800 dark:text-amber-200">{overallProgress.pending}</p>
+          <p className="mt-1 text-[11px] text-amber-700/80 dark:text-amber-300/80">{pendingCredits} Credits</p>
+        </div>
+        <div className="min-w-0 rounded-md border border-slate-300/80 bg-slate-50 p-2.5 dark:border-slate-700 dark:bg-slate-800/80">
+          <p className="truncate text-[11px] font-medium text-muted-foreground">Total</p>
+          <p className="mt-1 truncate text-base font-semibold leading-tight tabular-nums">{overallProgress.total} Courses</p>
+          <p className="mt-1 text-[11px] text-muted-foreground">{totalCredits} Credits</p>
         </div>
       </div>
 
-      {/* Detailed Progress View (Animated expand/collapse) */}
-      <Collapsible open={showDetailedProgress} onOpenChange={setShowDetailedProgress}>
-        <CollapsibleContent className="overflow-hidden data-[state=open]:animate-collapsible-down data-[state=closed]:animate-collapsible-up">
-          <div className="mt-6 pt-4 border-t border-gray-200 dark:border-gray-700">
-            <h3 className="text-lg font-medium mb-4">Detailed Progress</h3>
+      <PopoverContent
+        align="end"
+        side="bottom"
+        sideOffset={8}
+        collisionPadding={8}
+        className="z-[20010] w-[min(42rem,calc(100vw-2rem))] overflow-y-auto p-4 sm:p-5"
+        style={{ maxHeight: "min(75vh, 42rem, var(--radix-popover-content-available-height, 75vh))" }}
+      >
+        <div className="space-y-5">
+          <div className="border-b border-slate-200 pb-3 dark:border-slate-700">
+            <h3 className="text-base font-semibold">Detailed Progress</h3>
+            <p className="mt-1 text-xs text-muted-foreground">{programLabel}</p>
+          </div>
 
             {/* Year Progress */}
-            <div className="mb-6">
+            <div>
               <h4 className="text-md font-medium mb-3">Progress by Year</h4>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
                 {Object.entries(progressByYear).map(([year, stats]) => {
@@ -2308,13 +2513,12 @@ const OverallProgress = ({
                 )
               })}
             </AnimatePresence>
-          </div>
-        </CollapsibleContent>
-      </Collapsible>
+        </div>
+      </PopoverContent>
 
       {/* Note about course status persistence */}
       <AnimatePresence initial={false}>
-        {!isFloating ? (
+        {!isFloating && showStatusNote ? (
           <motion.div
             key="overall-progress-note"
             initial={{ height: 0, opacity: 0, y: -6, marginTop: 0 }}
@@ -2323,19 +2527,29 @@ const OverallProgress = ({
             transition={{ duration: 0.25, ease: "easeInOut" }}
             className="overflow-hidden"
           >
-            <div className="p-3 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-md text-sm text-blue-700 dark:text-blue-300">
-              <p className="flex items-center">
-                <AlertCircle className="h-4 w-4 mr-2 flex-shrink-0" />
-                <span>
+            <div className="status-note-attention flex items-start gap-2 rounded-md border border-blue-200 bg-blue-50 p-3 pr-2 text-xs leading-relaxed text-blue-800 dark:border-blue-800 dark:bg-blue-900/20 dark:text-blue-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <p className="min-w-0 flex-1">
                   <strong>Note:</strong> Course statuses are saved to your browser's local storage. After marking courses
                   as "Active", use the "Go to Schedule Maker" button to see available sections for your active courses.
-                </span>
               </p>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                aria-label="Dismiss course status note"
+                className="relative -mr-1 -mt-1 h-7 w-7 shrink-0 text-blue-800 hover:bg-blue-100 dark:text-blue-200 dark:hover:bg-blue-900/50"
+                onClick={dismissStatusNote}
+              >
+                <X className="h-4 w-4" />
+                <span className="pointer-fine:hidden absolute left-1/2 top-1/2 size-[max(100%,3rem)] -translate-x-1/2 -translate-y-1/2" aria-hidden="true" />
+              </Button>
             </div>
           </motion.div>
         ) : null}
       </AnimatePresence>
-    </div>
+      </div>
+    </Popover>
   )
 }
 
@@ -2559,122 +2773,282 @@ const AcademicTimeline = ({
   currentTerm,
   onCurrentTermChange,
   yearLevelOptions,
-  onExtendYearOptions,
+  activeCourseCount,
+  onMarkActiveCourse,
 }: AcademicTimelineProps) => {
   const [inputValue, setInputValue] = useState<string>(String(startYear))
-  const [isPlannerHover, setIsPlannerHover] = useState(false)
+  const [startYearOpen, setStartYearOpen] = useState(false)
 
   // Keep local input in sync with prop changes
   useEffect(() => {
     setInputValue(String(startYear))
   }, [startYear])
 
-  return (
-    <div className="mb-6 rounded-lg border border-slate-200/80 bg-white p-3 shadow-sm dark:border-slate-700/80 dark:bg-gray-800/95">
-      <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-        <h2 className="flex items-center gap-2 text-base font-semibold leading-none">
-          <GraduationCap className="h-4.5 w-4.5" />
-          Academic Timeline
-        </h2>
-        <Button
-          asChild
-          variant="outline"
-          size="sm"
-          className="group h-8 w-full justify-start border-blue-200/80 bg-blue-50 px-2.5 text-xs font-medium text-blue-700 hover:bg-blue-100 hover:text-blue-800 dark:border-blue-700/70 dark:bg-blue-900/25 dark:text-blue-300 dark:hover:bg-blue-900/40 dark:hover:text-blue-200 sm:w-auto"
-        >
-          <Link
-            href="/academic-planner"
-            className="inline-flex items-center gap-1.5"
-            onMouseEnter={() => setIsPlannerHover(true)}
-            onMouseLeave={() => setIsPlannerHover(false)}
-            onFocus={() => setIsPlannerHover(true)}
-            onBlur={() => setIsPlannerHover(false)}
-          >
-            <Calendar className="h-3.5 w-3.5" />
-            <span className="relative inline-block max-w-full overflow-hidden text-left leading-none sm:min-w-[14.5rem]">
-              <motion.span
-                className="block truncate"
-                animate={{ opacity: isPlannerHover ? 0 : 1, y: isPlannerHover ? -6 : 0 }}
-                transition={{ duration: 0.25, ease: "easeInOut" }}
-              >
-                Expected Graduation: {expectedGraduation}
-              </motion.span>
-              <motion.span
-                className="pointer-events-none absolute inset-0 truncate"
-                animate={{ opacity: isPlannerHover ? 1 : 0, y: isPlannerHover ? 0 : 6 }}
-                transition={{ duration: 0.25, ease: "easeInOut" }}
-              >
-                Open Academic Planner
-              </motion.span>
-            </span>
-          </Link>
-        </Button>
+  const cardClassName =
+    "h-full rounded-lg border border-slate-200/80 bg-white p-4 shadow-sm dark:border-slate-700/80 dark:bg-gray-800/95"
+  const heading = (
+    <div className="mb-5 flex items-center gap-2">
+      <h2 className="flex items-center gap-2 text-base font-semibold leading-none">
+        <GraduationCap className="h-4.5 w-4.5" />
+        Academic Timeline
+      </h2>
+    </div>
+  )
+
+  if (yearLevelOptions === null) {
+    return (
+      <div className={cn(cardClassName, "flex flex-col")}>
+        {heading}
+        <div role="status" className="flex flex-1 items-center justify-center gap-3 text-sm text-muted-foreground">
+          <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-blue-50 text-blue-600 dark:bg-blue-950/60 dark:text-blue-300">
+            <RefreshCw className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+          </span>
+          <div>
+            <p className="font-medium text-foreground">Checking your Academic Planner...</p>
+            <p className="mt-0.5 text-xs">Getting your saved timeline ready.</p>
+          </div>
+        </div>
       </div>
+    )
+  }
 
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-        <div className="space-y-1">
-          <Label htmlFor="start-year" className="text-xs font-medium text-muted-foreground">
-            Starting Year
-          </Label>
-          <Input
-            id="start-year"
-            type="text"
-            value={inputValue}
-            onChange={(e) => setInputValue(e.target.value)}
-            onBlur={() => handleStartYearChange(inputValue)}
-            className="h-8 w-full text-sm"
-            inputMode="numeric"
-            pattern="\\d*"
-            placeholder="2025"
-          />
-        </div>
+  const hasPlannerTimeline = yearLevelOptions.length > 0
+  const timelineYears = hasPlannerTimeline ? yearLevelOptions : [1, 2, 3, 4]
+  const expectedYearMatch = hasPlannerTimeline ? expectedGraduation.match(/\b(?:19|20)\d{2}\b/) : null
+  const graduationYear = expectedYearMatch ? Number(expectedYearMatch[0]) : startYear + timelineYears.length
+  const currentYearIndex = timelineYears.indexOf(currentYearLevel)
+  const nodeCount = timelineYears.length + 2
+  const trackInset = `${50 / nodeCount}%`
+  const progressRatio = currentYearIndex < 0 ? 0 : (currentYearIndex + 1) / (timelineYears.length + 1)
+  const canSetUpPlanner = activeCourseCount > 0
+  const parsedStartYear = Number(inputValue)
+  const isStartYearValid =
+    /^\d{4}$/.test(inputValue) && Number.isInteger(parsedStartYear) && parsedStartYear >= 2000 && parsedStartYear <= 2100
 
-        <div className="space-y-1">
-          <Label className="text-xs font-medium text-muted-foreground">Current Year</Label>
-          <Select
-            value={String(currentYearLevel)}
-            onValueChange={(value) => {
-              if (value === "extend") {
-                onExtendYearOptions()
-                return
-              }
-              const parsed = Number.parseInt(value, 10)
-              if (!Number.isNaN(parsed)) {
-                onCurrentYearLevelChange(parsed)
-              }
-            }}
-          >
-            <SelectTrigger className="h-8 w-full text-sm">
-              <SelectValue placeholder="Year" />
-            </SelectTrigger>
-            <SelectContent className="z-[14000]" position="popper">
-              {yearLevelOptions.map((year) => (
-                <SelectItem key={year} value={String(year)}>
-                  Year {year}
-                </SelectItem>
-              ))}
-              <SelectItem value="extend" className="font-semibold text-emerald-600">
-                Year {yearLevelOptions.length + 1} +
-              </SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
+  const commitStartYear = () => {
+    if (!isStartYearValid) return
+    handleStartYearChange(String(parsedStartYear))
+    setInputValue(String(parsedStartYear))
+    setStartYearOpen(false)
+  }
 
-        <div className="space-y-1">
-          <Label className="text-xs font-medium text-muted-foreground">Current Term</Label>
-          <Select value={currentTerm} onValueChange={(value: TermName) => onCurrentTermChange(value)}>
-            <SelectTrigger className="h-8 w-full text-sm">
-              <SelectValue placeholder="Term" />
-            </SelectTrigger>
-            <SelectContent className="z-[14000]" position="popper">
-              {["Term 1", "Term 2", "Term 3"].map((term) => (
-                <SelectItem key={term} value={term}>
-                  {term}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+  return (
+    <div className={cn(cardClassName, "relative")}>
+      {heading}
+
+      <div className={cn("relative", !hasPlannerTimeline && "min-h-[9.5rem]")}>
+        <div
+          aria-hidden={!hasPlannerTimeline}
+          className={cn(
+            "relative",
+            !hasPlannerTimeline && "pointer-events-none select-none translate-y-8 opacity-60",
+            hasPlannerTimeline && "translate-y-4",
+          )}
+        >
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-[0.6rem] h-0.5 rounded-full bg-slate-200 dark:bg-slate-700"
+          style={{ left: trackInset, right: trackInset }}
+        />
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-[0.6rem] h-0.5 origin-left rounded-full bg-emerald-500 transition-transform duration-300 ease-out motion-reduce:transition-none"
+          style={{
+            left: trackInset,
+            right: trackInset,
+            transform: `scaleX(${progressRatio})`,
+          }}
+        />
+
+        <div className="relative z-10 flex items-start" role="group" aria-label="Academic year milestones">
+          <div className="flex min-w-0 flex-1 flex-col items-center text-center">
+            <Popover
+              open={startYearOpen}
+              onOpenChange={(open) => {
+                setStartYearOpen(open)
+                if (!open) setInputValue(String(startYear))
+              }}
+            >
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  disabled={!hasPlannerTimeline}
+                  aria-label={`Edit starting year, currently ${startYear}`}
+                  className="flex min-w-0 flex-col items-center rounded-md px-1 text-xs leading-tight text-muted-foreground outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 motion-reduce:transition-none"
+                >
+                  <span className="mb-2 flex h-5 items-center justify-center">
+                    <span className="size-3 rounded-full border-2 border-blue-400 bg-white dark:border-blue-300 dark:bg-slate-900" />
+                  </span>
+                  <span className="font-semibold text-foreground">{startYear}</span>
+                  <span className="mt-0.5 max-w-full break-words">Starting Year</span>
+                </button>
+              </PopoverTrigger>
+              <PopoverContent align="start" side="bottom" className="z-[14000] w-64 space-y-3 p-3">
+                <div>
+                  <Label htmlFor="timeline-start-year" className="text-sm font-medium">Starting Year</Label>
+                  <Input
+                    id="timeline-start-year"
+                    name="timeline-start-year"
+                    type="number"
+                    min={2000}
+                    max={2100}
+                    step={1}
+                    value={inputValue}
+                    onChange={(event) => setInputValue(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault()
+                        commitStartYear()
+                      }
+                    }}
+                    className="mt-1 h-9 text-sm"
+                  />
+                </div>
+                <div className="flex justify-end gap-2">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 text-xs"
+                    onClick={() => setStartYearOpen(false)}
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-8 text-xs"
+                    onClick={commitStartYear}
+                    disabled={!isStartYearValid}
+                  >
+                    Save year
+                  </Button>
+                </div>
+              </PopoverContent>
+            </Popover>
+          </div>
+
+          {timelineYears.map((year) => {
+            const isCurrentYear = year === currentYearLevel
+
+            return (
+              <div key={year} className="flex min-w-0 flex-1 flex-col items-center">
+                <button
+                  type="button"
+                  disabled={!hasPlannerTimeline}
+                  aria-pressed={isCurrentYear}
+                  aria-label={`Set current year to Year ${year}`}
+                  onClick={() => onCurrentYearLevelChange(year)}
+                  className="flex w-full min-w-0 flex-col items-center rounded-md px-1 text-xs leading-tight outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 motion-reduce:transition-none"
+                >
+                  <span className="mb-2 flex h-5 items-center justify-center">
+                    <span
+                      className={cn(
+                        "size-3 rounded-full border-2 transition-colors motion-reduce:transition-none",
+                        isCurrentYear
+                          ? "border-emerald-500 bg-emerald-500 ring-4 ring-emerald-500/20"
+                          : "border-slate-400 bg-white dark:border-slate-500 dark:bg-slate-900",
+                      )}
+                    />
+                  </span>
+                  <span
+                    className={cn(
+                      "max-w-full whitespace-nowrap rounded-full px-0.5 py-1 text-xs font-medium sm:px-2",
+                      isCurrentYear
+                        ? "bg-emerald-600 text-white shadow-sm dark:bg-emerald-500 dark:text-slate-950"
+                        : "text-muted-foreground",
+                    )}
+                  >
+                    Year {year}
+                  </span>
+                </button>
+                {isCurrentYear && (
+                  <Select
+                    value={currentTerm}
+                    onValueChange={(value: TermName) => onCurrentTermChange(value)}
+                    disabled={!hasPlannerTimeline}
+                  >
+                    <SelectTrigger
+                      id="timeline-term"
+                      aria-label="Current term"
+                      className="mt-2 flex h-7 w-[5rem] cursor-pointer flex-col items-center justify-center gap-0 rounded-full border-transparent bg-emerald-600 px-2 py-1 text-center text-xs font-medium leading-none text-white hover:bg-emerald-700 focus:ring-emerald-500 [&>svg]:hidden dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
+                    >
+                      <SelectValue placeholder="Term" />
+                    </SelectTrigger>
+                    <SelectContent className="z-[14000]" position="popper">
+                      {TERM_SEQUENCE.map((term) => (
+                        <SelectItem key={term} value={term}>
+                          {term}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                )}
+              </div>
+            )
+          })}
+
+          <div className="flex min-w-0 flex-1 flex-col items-center text-center">
+            <Button
+              asChild
+              variant="ghost"
+              className="h-auto min-w-0 flex-1 flex-col gap-0 whitespace-normal rounded-md px-1 py-0 text-center text-xs leading-tight text-muted-foreground hover:bg-transparent hover:text-foreground"
+            >
+              <Link
+                href="/academic-planner"
+                aria-label={`Expected graduation ${graduationYear}; open Academic Planner`}
+                tabIndex={hasPlannerTimeline ? 0 : -1}
+              >
+                <span className="mb-2 flex h-5 items-center justify-center">
+                  <span className="flex size-6 items-center justify-center rounded-full border border-blue-400 bg-blue-50 text-blue-700 dark:border-blue-300 dark:bg-blue-950 dark:text-blue-200">
+                    <GraduationCap className="h-4 w-4 shrink-0" />
+                  </span>
+                </span>
+                <span className="font-semibold text-foreground">{graduationYear}</span>
+                <span className="mt-0.5 max-w-full break-words text-center">Expected Graduation</span>
+              </Link>
+            </Button>
+          </div>
         </div>
+        </div>
+        {!hasPlannerTimeline && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center rounded-md bg-white/25 p-2 backdrop-blur-[2px] dark:bg-gray-900/25">
+            <div className="w-full max-w-sm rounded-md border border-slate-200/80 bg-white/65 p-3 text-center shadow-sm dark:border-slate-700/80 dark:bg-gray-800/65">
+              <p className="text-sm font-semibold text-foreground">
+                Set up your Academic Planner to show your timeline.
+              </p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                {canSetUpPlanner
+                  ? `${activeCourseCount} active ${activeCourseCount === 1 ? "course is" : "courses are"} ready for planning.`
+                  : "Mark at least one course as Active to unlock planner setup."}
+              </p>
+              <div className="mt-3 flex flex-wrap justify-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8"
+                  onClick={onMarkActiveCourse}
+                >
+                  {canSetUpPlanner ? "View courses" : "Mark a course Active"}
+                </Button>
+                {canSetUpPlanner ? (
+                  <Button asChild size="sm" className="h-8">
+                    <Link href="/academic-planner">
+                      <GraduationCap className="mr-1.5 h-4 w-4" />
+                      Set up Academic Planner
+                    </Link>
+                  </Button>
+                ) : (
+                  <Button type="button" size="sm" className="h-8" disabled>
+                    Set up Academic Planner
+                  </Button>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
       </div>
 
     </div>
@@ -2684,8 +3058,11 @@ const AcademicTimeline = ({
 // --- Main Component ---
 
 export default function CourseTracker() {
+  const prefersReducedMotion = useReducedMotion()
   const [courses, setCourses] = useState<Course[]>(() => hydrateCourses(initialCourses as unknown as Course[]))
   const [searchTerm, setSearchTerm] = useState("")
+  const [courseYearFilter, setCourseYearFilter] = useState<number | "all">("all")
+  const [courseTermFilter, setCourseTermFilter] = useState<TermName | "all">("all")
   const [courseCodeAliases, setCourseCodeAliases] = useState<
     Record<string, string | { canonical: string; displayAlias?: boolean }>
   >({})
@@ -2696,9 +3073,9 @@ export default function CourseTracker() {
   const [expandedCourseId, setExpandedCourseId] = useState<string | null>(null) // Track expanded card
   const [saveMessage, setSaveMessage] = useState<string | null>(null)
   const [viewMode, setViewMode] = useState<"card" | "table">("card")
-  const [showDetailedProgress, setShowDetailedProgress] = useState(false)
   const [startYear, setStartYear] = useState<number>(new Date().getFullYear())
   const [expectedGraduationLabel, setExpectedGraduationLabel] = useState<string>("N/A")
+  const [plannerTimelineYears, setPlannerTimelineYears] = useState<number[] | null>(null)
   const [gamificationState, setGamificationState] = useState<GamificationState>({ xp: 0, unlockedBadges: [] })
   const [rewardOverlay, setRewardOverlay] = useState<RewardOverlayState | null>(null)
   const [rewardStage, setRewardStage] = useState<"old" | "unlock" | "new">("new")
@@ -2753,12 +3130,28 @@ export default function CourseTracker() {
   const bottomNavigationRef = useRef<HTMLDivElement | null>(null)
   const [isProgressSticky, setIsProgressSticky] = useState(false)
   const isProgressStickyRef = useRef(false)
+  const progressReturnAnimatingRef = useRef(false)
+  const lastProgressCardTopRef = useRef<number | null>(null)
+  const progressReturnTimeoutRef = useRef<number | null>(null)
+  const progressCardSourceRectRef = useRef<{
+    left: number
+    top: number
+    width: number
+    height: number
+  } | null>(null)
   const [progressCardSourceRect, setProgressCardSourceRect] = useState<{
     left: number
     top: number
     width: number
     height: number
   } | null>(null)
+  const floatingProgressTransition = {
+    left: { type: "spring" as const, stiffness: 260, damping: 32, mass: 0.85 },
+    top: { type: "spring" as const, stiffness: 260, damping: 32, mass: 0.85 },
+    width: { type: "spring" as const, stiffness: 260, damping: 32, mass: 0.85 },
+    height: { duration: 0.32, ease: "easeOut" as const },
+    opacity: { duration: 0.18, ease: "easeOut" as const },
+  }
   const [gradeModalCourseId, setGradeModalCourseId] = useState<string | null>(null)
   const [gradeModalForm, setGradeModalForm] = useState<GradeModalFormState>({ year: null, term: null, grade: "" })
   const [gradeModalError, setGradeModalError] = useState<string | null>(null)
@@ -2797,6 +3190,26 @@ export default function CourseTracker() {
   const [actionHistory, setActionHistory] = useState<TrackerActionHistoryEntry[]>([])
   const [historyPopupOpen, setHistoryPopupOpen] = useState(false)
   const [isMobile, setIsMobile] = useState(false)
+
+  const scrollToCourses = useCallback(() => {
+    const yearsToOpen: Record<number, boolean> = {}
+    const termsToOpen: Record<string, boolean> = {}
+    courses.forEach((course) => {
+      yearsToOpen[course.year] = true
+      termsToOpen[`${course.year}::${course.term}`] = true
+    })
+    setOpenYears(yearsToOpen)
+    setOpenTerms(termsToOpen)
+    setFilterStatus("all")
+    setCourseYearFilter("all")
+    setCourseTermFilter("all")
+    setSearchTerm("")
+
+    const courseList = document.getElementById("course-display")
+    if (!courseList) return
+    courseList.scrollIntoView({ behavior: "smooth", block: "start" })
+    courseList.focus({ preventScroll: true })
+  }, [courses])
 
   useEffect(() => {
     const handleResize = () => {
@@ -3411,8 +3824,18 @@ export default function CourseTracker() {
       const sanitized = Math.max(1, Math.floor(value))
       ensureYearOption(sanitized)
       setCurrentYearLevel(sanitized)
+      saveTrackerPreferences({ startYear, currentYearLevel: sanitized, currentTerm })
     },
-    [ensureYearOption],
+    [currentTerm, ensureYearOption, startYear],
+  )
+
+  const handleCurrentTermChange = useCallback(
+    (term: TermName) => {
+      setCurrentTerm(term)
+      setSetupTerm(term)
+      saveTrackerPreferences({ startYear, currentYearLevel, currentTerm: term })
+    },
+    [currentYearLevel, startYear],
   )
 
   const stopGradeImportAlertTone = useCallback(() => {
@@ -4153,12 +4576,13 @@ export default function CourseTracker() {
   // Calculate academic years and expected graduation
   const academicYears = useMemo(() => calculateAcademicYears(startYear), [startYear])
 
-  const refreshExpectedGraduation = useCallback(() => {
+  const refreshPlannerTimeline = useCallback(() => {
     const snapshot = loadPlannerSnapshot()
-    const hasPlan = snapshot && Array.isArray(snapshot.semesters) && snapshot.semesters.length > 0
+    const timelineYears = getPlannerTimelineYears(snapshot, startYear)
+    setPlannerTimelineYears(timelineYears)
 
-    if (!hasPlan) {
-      setExpectedGraduationLabel("Set-Up in Academic Planner")
+    if (timelineYears.length === 0) {
+      setExpectedGraduationLabel("N/A")
       return
     }
 
@@ -4167,19 +4591,19 @@ export default function CourseTracker() {
   }, [startYear])
 
   useEffect(() => {
-    refreshExpectedGraduation()
-  }, [refreshExpectedGraduation])
+    refreshPlannerTimeline()
+  }, [refreshPlannerTimeline])
 
   useEffect(() => {
     if (typeof window === "undefined") return
     const handleStorage = (event: StorageEvent) => {
       if (event.key === PLANNER_SAVED_PLAN_KEY || event.key === "startYear") {
-        refreshExpectedGraduation()
+        refreshPlannerTimeline()
       }
     }
     window.addEventListener("storage", handleStorage)
     return () => window.removeEventListener("storage", handleStorage)
-  }, [refreshExpectedGraduation])
+  }, [refreshPlannerTimeline])
 
   const markedCourseCount = useMemo(() => courses.filter((course) => course.status !== "pending").length, [courses])
 
@@ -4212,30 +4636,42 @@ export default function CourseTracker() {
   }, [normalizeAliasState, registerAliasMap])
 
   useEffect(() => {
-    const prefs = loadTrackerPreferences()
+    const applyTrackerPreferences = () => {
+      const prefs = loadTrackerPreferences()
 
-    if (prefs) {
-      if (typeof prefs.startYear === "number" && prefs.startYear >= 2000 && prefs.startYear <= 2100) {
-        setStartYear(prefs.startYear)
-        setSetupStartYearInput(String(prefs.startYear))
-      }
-      if (
-        typeof prefs.currentYearLevel === "number" &&
-        Number.isFinite(prefs.currentYearLevel) &&
-        prefs.currentYearLevel >= 1
-      ) {
-        const sanitizedLevel = Math.floor(prefs.currentYearLevel)
-        ensureYearOption(sanitizedLevel)
-        setCurrentYearLevel(sanitizedLevel)
-        setSetupYearLevel(sanitizedLevel)
-      }
-      if (prefs.currentTerm && TERM_SEQUENCE.includes(prefs.currentTerm as TermName)) {
-        setCurrentTerm(prefs.currentTerm as TermName)
-        setSetupTerm(prefs.currentTerm as TermName)
+      if (prefs) {
+        if (typeof prefs.startYear === "number" && prefs.startYear >= 2000 && prefs.startYear <= 2100) {
+          setStartYear(prefs.startYear)
+          setSetupStartYearInput(String(prefs.startYear))
+        }
+        if (
+          typeof prefs.currentYearLevel === "number" &&
+          Number.isFinite(prefs.currentYearLevel) &&
+          prefs.currentYearLevel >= 1
+        ) {
+          const sanitizedLevel = Math.floor(prefs.currentYearLevel)
+          ensureYearOption(sanitizedLevel)
+          setCurrentYearLevel(sanitizedLevel)
+          setSetupYearLevel(sanitizedLevel)
+        }
+        if (prefs.currentTerm && TERM_SEQUENCE.includes(prefs.currentTerm as TermName)) {
+          setCurrentTerm(prefs.currentTerm as TermName)
+          setSetupTerm(prefs.currentTerm as TermName)
+        }
       }
     }
 
+    applyTrackerPreferences()
     setPreferencesHydrated(true)
+
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key === TRACKER_PREFERENCES_KEY) {
+        applyTrackerPreferences()
+      }
+    }
+
+    window.addEventListener("storage", handleStorage)
+    return () => window.removeEventListener("storage", handleStorage)
   }, [ensureYearOption])
 
   useEffect(() => {
@@ -4540,33 +4976,70 @@ export default function CourseTracker() {
 
   useEffect(() => {
     const progressStickyTriggerOffset = 96
+    const clearReturnTimeout = () => {
+      if (progressReturnTimeoutRef.current === null) return
+      window.clearTimeout(progressReturnTimeoutRef.current)
+      progressReturnTimeoutRef.current = null
+    }
+
+    const finishProgressReturn = () => {
+      progressReturnTimeoutRef.current = null
+      if (!isProgressStickyRef.current || !progressCardRef.current) return
+
+      const rect = progressCardRef.current.getBoundingClientRect()
+      if (rect.top < progressStickyTriggerOffset) return
+
+      const sourceRect = {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      }
+      progressCardSourceRectRef.current = sourceRect
+      setProgressCardSourceRect(sourceRect)
+      progressReturnAnimatingRef.current = true
+      isProgressStickyRef.current = false
+      setIsProgressSticky(false)
+    }
+
     const handleScroll = () => {
       if (!progressCardRef.current) return
 
       const rect = progressCardRef.current.getBoundingClientRect()
-      const shouldFloat = rect.bottom <= progressStickyTriggerOffset
-
-      if (shouldFloat && !isProgressStickyRef.current) {
-        setProgressCardSourceRect({
-          left: rect.left,
-          top: rect.top,
-          width: rect.width,
-          height: rect.height,
-        })
+      const isScrollingDown =
+        lastProgressCardTopRef.current !== null && rect.top < lastProgressCardTopRef.current
+      lastProgressCardTopRef.current = rect.top
+      const sourceRect = {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      }
+      progressCardSourceRectRef.current = sourceRect
+      if (progressReturnAnimatingRef.current) {
+        progressReturnAnimatingRef.current = false
+        isProgressStickyRef.current = true
+        setProgressCardSourceRect(sourceRect)
+        setIsProgressSticky(true)
       }
 
-      if (!shouldFloat) {
-        setProgressCardSourceRect({
-          left: rect.left,
-          top: rect.top,
-          width: rect.width,
-          height: rect.height,
-        })
+      const shouldFloat = isProgressStickyRef.current
+        ? isScrollingDown || rect.top < progressStickyTriggerOffset
+        : rect.bottom <= progressStickyTriggerOffset
+
+      if (shouldFloat) {
+        clearReturnTimeout()
+        if (!isProgressStickyRef.current) {
+          setProgressCardSourceRect(sourceRect)
+          isProgressStickyRef.current = true
+          setIsProgressSticky(true)
+        }
+        return
       }
 
-      if (shouldFloat !== isProgressStickyRef.current) {
-        isProgressStickyRef.current = shouldFloat
-        setIsProgressSticky(shouldFloat)
+      if (isProgressStickyRef.current) {
+        clearReturnTimeout()
+        progressReturnTimeoutRef.current = window.setTimeout(finishProgressReturn, 140)
       }
     }
 
@@ -4574,6 +5047,7 @@ export default function CourseTracker() {
     window.addEventListener("scroll", handleScroll, { passive: true } as AddEventListenerOptions)
     window.addEventListener("resize", handleScroll, { passive: true } as AddEventListenerOptions)
     return () => {
+      clearReturnTimeout()
       window.removeEventListener("scroll", handleScroll)
       window.removeEventListener("resize", handleScroll)
     }
@@ -5795,9 +6269,12 @@ export default function CourseTracker() {
         matchesStatus = course.status === filterStatus
       }
 
-      return matchesSearch && matchesStatus
+      const matchesYear = courseYearFilter === "all" || course.year === courseYearFilter
+      const matchesTerm = courseTermFilter === "all" || course.term === courseTermFilter
+
+      return matchesSearch && matchesStatus && matchesYear && matchesTerm
     })
-  }, [courses, searchTerm, filterStatus, matchesCourseSearch])
+  }, [courses, searchTerm, filterStatus, courseYearFilter, courseTermFilter, matchesCourseSearch])
 
   // Group the filtered courses for display
   const groupedFilteredCourses = useMemo<CoursesByYearAndTerm>(() => groupCourses(filteredCourses), [filteredCourses])
@@ -7966,37 +8443,43 @@ export default function CourseTracker() {
           </DialogContent>
         </Dialog>
 
-        {/* Academic Year and Expected Graduation */}
-        <motion.div layout transition={{ layout: { duration: 0.25, ease: "easeInOut" } }}>
-          <AcademicTimeline
-            startYear={startYear}
-            handleStartYearChange={handleStartYearChange}
-            expectedGraduation={expectedGraduationLabel}
-            currentYearLevel={currentYearLevel}
-            onCurrentYearLevelChange={handleCurrentYearLevelChange}
-            currentTerm={currentTerm}
-            onCurrentTermChange={setCurrentTerm}
-            yearLevelOptions={yearLevelOptions}
-            onExtendYearOptions={extendYearOptions}
-          />
-        </motion.div>
-
-        {/* Overall Progress */}
-        <div ref={progressCardRef} className="mb-8 transition-all duration-300 ease-in-out">
-          <OverallProgress
-            overallProgress={overallProgress}
-            showDetailedProgress={showDetailedProgress}
-            setShowDetailedProgress={setShowDetailedProgress}
-            progressByYear={progressByYear}
-            progressByTerm={progressByTerm}
-            courses={courses}
-            isFloating={false}
-          />
+        {/* Program overview */}
+        <div className="@container mb-6">
+          <div className="grid grid-cols-1 items-stretch gap-4 @4xl:grid-cols-2 lg:grid-cols-2">
+            <div ref={progressCardRef} className="min-w-0 transition-all duration-300 ease-in-out">
+              <OverallProgress
+                overallProgress={overallProgress}
+                program={profileState.program}
+                progressByYear={progressByYear}
+                progressByTerm={progressByTerm}
+                courses={courses}
+                isFloating={false}
+              />
+            </div>
+            <motion.div layout transition={{ layout: { duration: 0.25, ease: "easeInOut" } }} className="h-full min-w-0">
+              <AcademicTimeline
+                startYear={startYear}
+                handleStartYearChange={handleStartYearChange}
+                expectedGraduation={expectedGraduationLabel}
+                currentYearLevel={currentYearLevel}
+                onCurrentYearLevelChange={handleCurrentYearLevelChange}
+                currentTerm={currentTerm}
+                onCurrentTermChange={handleCurrentTermChange}
+                yearLevelOptions={plannerTimelineYears}
+                activeCourseCount={overallProgress.active}
+                onMarkActiveCourse={scrollToCourses}
+              />
+            </motion.div>
+          </div>
         </div>
 
         {mounted && typeof document !== "undefined"
           ? createPortal(
-              <AnimatePresence>
+              <AnimatePresence
+                onExitComplete={() => {
+                  progressReturnAnimatingRef.current = false
+                }}
+              >
                 {isProgressSticky && (() => {
                   const viewportWidth = window.innerWidth
                   const viewportPadding = viewportWidth >= 1024 ? 32 : viewportWidth >= 768 ? 24 : 16
@@ -8024,27 +8507,33 @@ export default function CourseTracker() {
                         height: progressCardSourceRect?.height,
                         opacity: 1,
                       }}
-                      exit={progressCardSourceRect
-                        ? {
-                            left: progressCardSourceRect.left,
-                            top: progressCardSourceRect.top,
-                            width: progressCardSourceRect.width,
-                            height: progressCardSourceRect.height,
-                            opacity: 1,
-                          }
-                        : { opacity: 0 }}
-                      transition={{
-                        left: { type: "spring", stiffness: 260, damping: 32, mass: 0.85 },
-                        top: { type: "spring", stiffness: 260, damping: 32, mass: 0.85 },
-                        width: { type: "spring", stiffness: 260, damping: 32, mass: 0.85 },
-                        height: { duration: 0.32, ease: "easeOut" },
-                        opacity: { duration: 0.18, ease: "easeOut" },
+                      variants={{
+                        exit: () => {
+                          const sourceRect = progressCardSourceRectRef.current
+
+                          return sourceRect
+                            ? {
+                                left: sourceRect.left,
+                                top: sourceRect.top,
+                                width: sourceRect.width,
+                                height: sourceRect.height,
+                                opacity: 0,
+                                transition: prefersReducedMotion
+                                  ? { duration: 0 }
+                                  : {
+                                      ...floatingProgressTransition,
+                                      opacity: { duration: 0.18, ease: "easeOut", delay: 0.5 },
+                                    },
+                              }
+                            : { opacity: 0 }
+                        },
                       }}
+                      exit="exit"
+                      transition={floatingProgressTransition}
                     >
                       <OverallProgress
                         overallProgress={overallProgress}
-                        showDetailedProgress={showDetailedProgress}
-                        setShowDetailedProgress={setShowDetailedProgress}
+                        program={profileState.program}
                         progressByYear={progressByYear}
                         progressByTerm={progressByTerm}
                         courses={courses}
@@ -8073,13 +8562,20 @@ export default function CourseTracker() {
             pendingEligibleVisibleCount={eligiblePendingVisibleCourses.length}
             activeVisibleCount={activeVisibleCourseIds.length}
             futureVisibleCount={futureVisibleCourseIds.length}
+            futureCount={courses.filter((course) => canTakeNext(course)).length}
             onMarkEligiblePendingAsActive={openPendingActivationConfirmation}
             onMarkAllActiveAsPassed={markVisibleActiveAsPassed}
             onMarkAllFutureAsActive={markVisibleFutureAsActive}
+            onSaveGradesAsPdf={openTranscriptModal}
+            courseYearFilter={courseYearFilter}
+            onCourseYearFilterChange={setCourseYearFilter}
+            courseTermFilter={courseTermFilter}
+            onCourseTermFilterChange={setCourseTermFilter}
+            yearLevelOptions={yearLevelOptions}
           />
 
           {/* Course Display Area */}
-          <div className="mb-10">
+          <div id="course-display" tabIndex={-1} className="mb-10 scroll-mt-20 outline-none">
             {viewMode === "card" ? (
             <div className="space-y-6">
               {Object.keys(groupedFilteredCourses).length > 0 ? (
@@ -8750,17 +9246,6 @@ export default function CourseTracker() {
             </div>
           )}
         </div>
-
-        {viewMode === "table" && (
-          <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-sm text-muted-foreground">
-              Export your recorded grades as a PDF transcript.
-            </p>
-            <Button onClick={openTranscriptModal} className="w-full sm:w-auto">
-              Save Grades as PDF
-            </Button>
-          </div>
-        )}
 
         </motion.div>
 

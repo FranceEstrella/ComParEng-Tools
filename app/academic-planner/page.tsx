@@ -627,6 +627,16 @@ export default function AcademicPlanner() {
   const [startYear, setStartYear] = useState<number>(new Date().getFullYear())
   const [currentYear, setCurrentYear] = useState<number>(new Date().getFullYear())
   const [currentTerm, setCurrentTerm] = useState<string>("Term 1")
+  const persistCurrentAcademicPeriod = useCallback(
+    (year: number, term: string) => {
+      saveTrackerPreferences({
+        startYear,
+        currentYearLevel: Math.max(1, Math.floor(year - startYear + 1)),
+        currentTerm: normalizeTermLabel(term),
+      })
+    },
+    [startYear],
+  )
   const [loading, setLoading] = useState(true)
   const [openSemesters, setOpenSemesters] = useState<{ [key: string]: boolean }>({})
   const [expandingSemesterKey, setExpandingSemesterKey] = useState<string | null>(null)
@@ -8047,7 +8057,12 @@ export default function AcademicPlanner() {
                     <select
                       className="w-full p-2 border rounded-md dark:bg-gray-800 dark:border-gray-700"
                       value={currentYear}
-                      onChange={(e) => setCurrentYear(Number.parseInt(e.target.value))}
+                      onChange={(e) => {
+                        const year = Number.parseInt(e.target.value, 10)
+                        if (Number.isNaN(year)) return
+                        setCurrentYear(year)
+                        persistCurrentAcademicPeriod(year, currentTerm)
+                      }}
                     >
                       {Array.from({ length: 5 }, (_, i) => startYear + i).map((year) => (
                         <option key={year} value={year}>
@@ -8061,7 +8076,11 @@ export default function AcademicPlanner() {
                     <select
                       className="w-full p-2 border rounded-md dark:bg-gray-800 dark:border-gray-700"
                       value={currentTerm}
-                      onChange={(e) => setCurrentTerm(e.target.value)}
+                      onChange={(e) => {
+                        const term = normalizeTermLabel(e.target.value)
+                        setCurrentTerm(term)
+                        persistCurrentAcademicPeriod(currentYear, term)
+                      }}
                     >
                       <option value="Term 1">Term 1</option>
                       <option value="Term 2">Term 2</option>
